@@ -93,14 +93,16 @@ jobs:
               ForEach-Object { Copy-Item $_.FullName -Destination $dist -Force }
           }
 
-          # VC++ ランタイム検索パス（OpenMP / CRT）
+          # VC++ ランタイム検索パス（OpenMP / CRT：新しいバージョンを優先）
           $vcRedistDirs = @()
           $vcRedistRoot = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC"
           if (Test-Path $vcRedistRoot) {
             $vcRedistDirs = Get-ChildItem -Path $vcRedistRoot -Directory |
+              Sort-Object Name -Descending |
               ForEach-Object {
                 Get-ChildItem -Path (Join-Path $_.FullName "x64") -Directory -ErrorAction SilentlyContinue |
                   Where-Object { $_.Name -match "Microsoft\.VC\d+\.(CRT|OpenMP)$" } |
+                  Sort-Object Name -Descending |
                   Select-Object -ExpandProperty FullName
               }
           }
@@ -114,7 +116,7 @@ jobs:
           if ($dumpbin) {
             Write-Host "Using dumpbin: $dumpbin"
             $searchDirs = @($cudaBin) + $sslBins + $vcRedistDirs + @("C:\Windows\System32") | Where-Object { $_ -and (Test-Path $_) }
-            $osSkipRegex = "^(api-ms-win-|ext-ms-win-|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|shell32|ole32|oleaut32|comdlg32|comctl32|ws2_32|wsock32|crypt32|bcrypt|ncrypt|secur32|iphlpapi|winmm|version|shlwapi|rpcrt4|cfgmgr32|setupapi|dbghelp|imm32|msvcrt|ucrtbase|d3d\d+|dxgi|opengl32|glu32|gdiplus|winhttp|wininet|mpr|netapi32|psapi|userenv|uxtheme|dwmapi|avrt|mfplat|mfreadwrite|mfuuid|nvcuda|nvapi64|pdh|powrprof|wtsapi32|tbs|cryptbase)\.dll$"
+            $osSkipRegex = "^(kernel32|kernelbase|ntdll|user32|gdi32|advapi32|shell32|ole32|oleaut32|comdlg32|comctl32|ws2_32|wsock32|crypt32|bcrypt|ncrypt|secur32|iphlpapi|winmm|version|shlwapi|rpcrt4|cfgmgr32|setupapi|dbghelp|imm32|msvcrt|ucrtbase|d3d\d+|dxgi|opengl32|glu32|gdiplus|winhttp|wininet|mpr|netapi32|psapi|userenv|uxtheme|dwmapi|avrt|mfplat|mfreadwrite|mfuuid|nvcuda|nvapi64|pdh|powrprof|wtsapi32|tbs|cryptbase)\.dll$"
 
             for ($pass = 1; $pass -le 3; $pass++) {
               $copied = 0
@@ -125,6 +127,7 @@ jobs:
                 foreach ($line in $out) {
                   if ($line -match "^\s+([^\s]+\.dll)\s*$") {
                     $dep = $Matches[1]
+                    if ($dep -match "^(api-ms-win-|ext-ms-win-)") { continue }
                     if ($dep -match $osSkipRegex) { continue }
                     if (Test-Path (Join-Path $dist $dep)) { continue }
                     $found = $null
@@ -157,28 +160,35 @@ jobs:
           }
 
           Write-Host "=== Packaged files in $dist ==="
-          Get-ChildItem $dist | Format-Table Name, Length -AutoSize
+          Get-ChildItem $dist | ForEach-Object {
+            [PSCustomObject]@{
+              Name    = $_.Name
+              Length  = $_.Length
+              Version = $_.VersionInfo.FileVersion
+            }
+          } | Format-Table Name, Length, Version -AutoSize
 
-          # ビルド結果確認（--help に snapref が出るか記録）
-          $helpText = & "$dist\sd-cli.exe" --help 2>&1 | Out-String
-          $helpExit = $LASTEXITCODE
-          $helpText | Out-File -FilePath "$dist\sd-cli-help.txt" -Encoding utf8
-          $helpHex = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$helpExit), 0)
-          Write-Host ("sd-cli.exe --help exit code: {0} (0x{1:X8})" -f $helpExit, $helpHex)
-          if ($helpExit -eq 0 -and $helpText -match "snapref") {
-            Write-Host "OK: --snapref options detected in sd-cli.exe"
-          } elseif ($helpExit -eq 0) {
-            Write-Host "WARN: --snapref not found in --help output"
+          # ビルド結果確認（nvcuda.dll がないランナー上ではスキップして正常終了させる）
+          $nvcudaPath = Join-Path $env:WINDIR "System32\nvcuda.dll"
+          if (-not (Test-Path $nvcudaPath)) {
+            Write-Host "INFO: nvcuda.dll not found on runner; skipping runtime --help check."
+            "Skipped on GitHub Actions runner (no NVIDIA driver / nvcuda.dll)." | Out-File -FilePath "$dist\sd-cli-help.txt" -Encoding utf8
           } else {
-            Write-Warning "sd-cli.exe --help failed with exit code $helpExit (0x$($helpHex.ToString('X8')))"
+            $helpText = & "$dist\sd-cli.exe" --help 2>&1 | Out-String
+            $helpExit = $LASTEXITCODE
+            $helpText | Out-File -FilePath "$dist\sd-cli-help.txt" -Encoding utf8
+            $helpHex = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$helpExit), 0)
+            Write-Host ("sd-cli.exe --help exit code: {0} (0x{1:X8})" -f $helpExit, $helpHex)
+            if ($helpExit -eq 0 -and $helpText -match "snapref") {
+              Write-Host "OK: --snapref options detected in sd-cli.exe"
+            } elseif ($helpExit -eq 0) {
+              Write-Host "WARN: --snapref not found in --help output"
+            } else {
+              Write-Warning "sd-cli.exe --help failed with exit code $helpExit (0x$($helpHex.ToString('X8')))"
+            }
           }
 
-          # --help の成否にかかわらずビルド済み成果物を必ず zip 化する
           Compress-Archive -Path "$dist\*" -DestinationPath "sd-cli-win-cuda-${{ env.SDCPP_REF }}.zip" -Force
-
-          if ($helpExit -ne 0) {
-            Write-Warning "Artifact will still be uploaded so build time is not wasted."
-          }
 
       - name: Upload Artifact
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
