@@ -1,0 +1,91 @@
+name: Build sd-cli Windows CUDA (SnapRef)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "sepiablue-ai/stable-diffusion.cpp branch or tag"
+        required: true
+        default: "anima-lowmem-7"
+        type: choice
+        options:
+          - anima-lowmem-7
+          - anima-snapref-1
+      cuda_archs:
+        description: "CMAKE_CUDA_ARCHITECTURES (86=RTX 3050 Ti, 75=GTX 1660 SUPER)"
+        required: true
+        default: "75;86"
+        type: string
+
+jobs:
+  build-windows-cuda:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout sepiablue-ai/stable-diffusion.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: sepiablue-ai/stable-diffusion.cpp
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install CUDA Toolkit 12.8.1
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: "12.8.1"
+          method: "network"
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration"]'
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DSD_CUDA=ON `
+            -DSD_BUILD_SHARED_LIBS=ON `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_archs }}"
+
+      - name: Build sd-cli
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target sd-cli --parallel
+
+      - name: Package executable and DLLs
+        shell: pwsh
+        run: |
+          $dist = "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          # sd-cli.exe とビルド生成 DLL を回収
+          Get-ChildItem -Path build -Recurse -Include "sd-cli.exe","*.dll" |
+            Where-Object { $_.DirectoryName -match "\\Release$" } |
+            ForEach-Object { Copy-Item $_.FullName -Destination $dist -Force }
+
+          # CUDA ランタイム DLL を同梱（実家PCで追加インストール不要にする）
+          $cudaBin = Join-Path $env:CUDA_PATH "bin"
+          if (Test-Path $cudaBin) {
+            Get-ChildItem -Path $cudaBin -Include "cudart64_*.dll","cublas64_*.dll","cublasLt64_*.dll" |
+              ForEach-Object { Copy-Item $_.FullName -Destination $dist -Force }
+          }
+
+          # ビルド結果確認（--help に snapref が出るか記録）
+          $helpText = & "$dist\sd-cli.exe" --help 2>&1 | Out-String
+          $helpText | Out-File -FilePath "$dist\sd-cli-help.txt" -Encoding utf8
+          if ($helpText -match "snapref") {
+            Write-Host "OK: --snapref options detected in sd-cli.exe"
+          } else {
+            Write-Host "WARN: --snapref not found in --help output"
+          }
+
+          Compress-Archive -Path "$dist\*" -DestinationPath "sd-cli-win-cuda-${{ inputs.ref }}.zip" -Force
+          Get-ChildItem $dist | Format-Table Name, Length -AutoSize
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sd-cli-win-cuda-${{ inputs.ref }}
+          path: sd-cli-win-cuda-${{ inputs.ref }}.zip
+          retention-days: 14
