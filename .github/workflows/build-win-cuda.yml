@@ -1,6 +1,11 @@
 name: Build sd-cli Windows CUDA (SnapRef)
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-win-cuda.yml"
   workflow_dispatch:
     inputs:
       ref:
@@ -22,12 +27,16 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
 
+    env:
+      SDCPP_REF: ${{ inputs.ref || 'anima-lowmem-7' }}
+      CUDA_ARCHS: ${{ inputs.cuda_archs || '75;86' }}
+
     steps:
       - name: Checkout sepiablue-ai/stable-diffusion.cpp
         uses: actions/checkout@v4
         with:
           repository: sepiablue-ai/stable-diffusion.cpp
-          ref: ${{ inputs.ref }}
+          ref: ${{ env.SDCPP_REF }}
           submodules: recursive
           fetch-depth: 1
 
@@ -47,7 +56,7 @@ jobs:
             -DSD_BUILD_SHARED_LIBS=ON `
             -DSD_USE_UPSTREAM_GGML=ON `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_archs }}"
+            -DCMAKE_CUDA_ARCHITECTURES="${{ env.CUDA_ARCHS }}"
 
       - name: Build sd-cli
         shell: pwsh
@@ -81,12 +90,12 @@ jobs:
             Write-Host "WARN: --snapref not found in --help output"
           }
 
-          Compress-Archive -Path "$dist\*" -DestinationPath "sd-cli-win-cuda-${{ inputs.ref }}.zip" -Force
+          Compress-Archive -Path "$dist\*" -DestinationPath "sd-cli-win-cuda-${{ env.SDCPP_REF }}.zip" -Force
           Get-ChildItem $dist | Format-Table Name, Length -AutoSize
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sd-cli-win-cuda-${{ inputs.ref }}
-          path: sd-cli-win-cuda-${{ inputs.ref }}.zip
+          name: sd-cli-win-cuda-${{ env.SDCPP_REF }}
+          path: sd-cli-win-cuda-${{ env.SDCPP_REF }}.zip
           retention-days: 14
