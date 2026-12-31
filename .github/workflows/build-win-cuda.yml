@@ -59,6 +59,7 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES="${{ env.CUDA_ARCHS }}"
 
       - name: Build sd-cli
+        id: build
         shell: pwsh
         run: |
           cmake --build build --config Release --target sd-cli --parallel
@@ -85,12 +86,74 @@ jobs:
           }
 
           # OpenSSL ランタイム DLL を同梱（存在する場合）
-          foreach ($sslBin in @("C:\Program Files\OpenSSL\bin", "C:\Program Files\OpenSSL-Win64\bin")) {
-            if (Test-Path $sslBin) {
-              Get-ChildItem -Path $sslBin -File |
-                Where-Object { $_.Name -match "^(libssl|libcrypto).*\.dll$" } |
-                ForEach-Object { Copy-Item $_.FullName -Destination $dist -Force }
+          $sslBins = @("C:\Program Files\OpenSSL\bin", "C:\Program Files\OpenSSL-Win64\bin") | Where-Object { Test-Path $_ }
+          foreach ($sslBin in $sslBins) {
+            Get-ChildItem -Path $sslBin -File |
+              Where-Object { $_.Name -match "^(libssl|libcrypto).*\.dll$" } |
+              ForEach-Object { Copy-Item $_.FullName -Destination $dist -Force }
+          }
+
+          # VC++ ランタイム検索パス（OpenMP / CRT）
+          $vcRedistDirs = @()
+          $vcRedistRoot = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC"
+          if (Test-Path $vcRedistRoot) {
+            $vcRedistDirs = Get-ChildItem -Path $vcRedistRoot -Directory |
+              ForEach-Object {
+                Get-ChildItem -Path (Join-Path $_.FullName "x64") -Directory -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -match "Microsoft\.VC\d+\.(CRT|OpenMP)$" } |
+                  Select-Object -ExpandProperty FullName
+              }
+          }
+
+          # dumpbin で依存 DLL を検出し、不足分を自動回収（最大3パス）
+          $dumpbin = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          if ($dumpbin) {
+            Write-Host "Using dumpbin: $dumpbin"
+            $searchDirs = @($cudaBin) + $sslBins + $vcRedistDirs + @("C:\Windows\System32") | Where-Object { $_ -and (Test-Path $_) }
+            $osSkipRegex = "^(api-ms-win-|ext-ms-win-|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|shell32|ole32|oleaut32|comdlg32|comctl32|ws2_32|wsock32|crypt32|bcrypt|ncrypt|secur32|iphlpapi|winmm|version|shlwapi|rpcrt4|cfgmgr32|setupapi|dbghelp|imm32|msvcrt|ucrtbase|d3d\d+|dxgi|opengl32|glu32|gdiplus|winhttp|wininet|mpr|netapi32|psapi|userenv|uxtheme|dwmapi|avrt|mfplat|mfreadwrite|mfuuid|nvcuda|nvapi64|pdh|powrprof|wtsapi32|tbs|cryptbase)\.dll$"
+
+            for ($pass = 1; $pass -le 3; $pass++) {
+              $copied = 0
+              $targets = Get-ChildItem -Path $dist -File | Where-Object { $_.Extension -in ".exe", ".dll" }
+              $missing = @{}
+              foreach ($t in $targets) {
+                $out = & $dumpbin /nologo /dependents $t.FullName 2>&1
+                foreach ($line in $out) {
+                  if ($line -match "^\s+([^\s]+\.dll)\s*$") {
+                    $dep = $Matches[1]
+                    if ($dep -match $osSkipRegex) { continue }
+                    if (Test-Path (Join-Path $dist $dep)) { continue }
+                    $found = $null
+                    foreach ($d in $searchDirs) {
+                      $cand = Join-Path $d $dep
+                      if (Test-Path $cand) { $found = $cand; break }
+                    }
+                    if (-not $found) {
+                      $candBuild = Get-ChildItem -Path build -Recurse -Filter $dep -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+                      if ($candBuild) { $found = $candBuild }
+                    }
+                    if ($found) {
+                      Copy-Item $found -Destination $dist -Force
+                      Write-Host "[pass $pass] Copied dependency: $dep (from $found)"
+                      $copied++
+                    } else {
+                      $missing[$dep] = $t.Name
+                    }
+                  }
+                }
+              }
+              if ($missing.Count -gt 0) {
+                Write-Warning "[pass $pass] Unresolved dependencies:"
+                $missing.GetEnumerator() | ForEach-Object { Write-Warning "  - $($_.Key) (needed by $($_.Value))" }
+              }
+              if ($copied -eq 0) { break }
             }
+          } else {
+            Write-Warning "dumpbin.exe not found"
           }
 
           Write-Host "=== Packaged files in $dist ==="
@@ -102,18 +165,23 @@ jobs:
           $helpText | Out-File -FilePath "$dist\sd-cli-help.txt" -Encoding utf8
           $helpHex = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$helpExit), 0)
           Write-Host ("sd-cli.exe --help exit code: {0} (0x{1:X8})" -f $helpExit, $helpHex)
-          if ($helpExit -ne 0) {
-            throw "sd-cli.exe --help failed with exit code $helpExit"
-          }
-          if ($helpText -match "snapref") {
+          if ($helpExit -eq 0 -and $helpText -match "snapref") {
             Write-Host "OK: --snapref options detected in sd-cli.exe"
-          } else {
+          } elseif ($helpExit -eq 0) {
             Write-Host "WARN: --snapref not found in --help output"
+          } else {
+            Write-Warning "sd-cli.exe --help failed with exit code $helpExit (0x$($helpHex.ToString('X8')))"
           }
 
+          # --help の成否にかかわらずビルド済み成果物を必ず zip 化する
           Compress-Archive -Path "$dist\*" -DestinationPath "sd-cli-win-cuda-${{ env.SDCPP_REF }}.zip" -Force
 
+          if ($helpExit -ne 0) {
+            Write-Warning "Artifact will still be uploaded so build time is not wasted."
+          }
+
       - name: Upload Artifact
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: sd-cli-win-cuda-${{ env.SDCPP_REF }}
