@@ -45,6 +45,7 @@ jobs:
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
             -DSD_CUDA=ON `
             -DSD_BUILD_SHARED_LIBS=ON `
+            -DSD_USE_UPSTREAM_GGML=ON `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_archs }}"
 
