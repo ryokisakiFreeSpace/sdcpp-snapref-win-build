@@ -77,13 +77,34 @@ jobs:
           # CUDA ランタイム DLL を同梱（実家PCで追加インストール不要にする）
           $cudaBin = Join-Path $env:CUDA_PATH "bin"
           if (Test-Path $cudaBin) {
-            Get-ChildItem -Path $cudaBin -Include "cudart64_*.dll","cublas64_*.dll","cublasLt64_*.dll" |
+            Get-ChildItem -Path $cudaBin -File |
+              Where-Object { $_.Name -match "^(cudart64_|cublas64_|cublasLt64_).*\.dll$" } |
               ForEach-Object { Copy-Item $_.FullName -Destination $dist -Force }
+          } else {
+            Write-Warning "CUDA bin directory not found: $cudaBin"
           }
+
+          # OpenSSL ランタイム DLL を同梱（存在する場合）
+          foreach ($sslBin in @("C:\Program Files\OpenSSL\bin", "C:\Program Files\OpenSSL-Win64\bin")) {
+            if (Test-Path $sslBin) {
+              Get-ChildItem -Path $sslBin -File |
+                Where-Object { $_.Name -match "^(libssl|libcrypto).*\.dll$" } |
+                ForEach-Object { Copy-Item $_.FullName -Destination $dist -Force }
+            }
+          }
+
+          Write-Host "=== Packaged files in $dist ==="
+          Get-ChildItem $dist | Format-Table Name, Length -AutoSize
 
           # ビルド結果確認（--help に snapref が出るか記録）
           $helpText = & "$dist\sd-cli.exe" --help 2>&1 | Out-String
+          $helpExit = $LASTEXITCODE
           $helpText | Out-File -FilePath "$dist\sd-cli-help.txt" -Encoding utf8
+          $helpHex = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$helpExit), 0)
+          Write-Host ("sd-cli.exe --help exit code: {0} (0x{1:X8})" -f $helpExit, $helpHex)
+          if ($helpExit -ne 0) {
+            throw "sd-cli.exe --help failed with exit code $helpExit"
+          }
           if ($helpText -match "snapref") {
             Write-Host "OK: --snapref options detected in sd-cli.exe"
           } else {
@@ -91,7 +112,6 @@ jobs:
           }
 
           Compress-Archive -Path "$dist\*" -DestinationPath "sd-cli-win-cuda-${{ env.SDCPP_REF }}.zip" -Force
-          Get-ChildItem $dist | Format-Table Name, Length -AutoSize
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
